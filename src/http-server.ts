@@ -45,10 +45,10 @@ function verifyStatelessToken(token: string, expectedType: 'access' | 'refresh' 
   }
 }
 
-let initPromise: Promise<McpServer> | null = null;
-const sessions = new Map<string, { transport: StreamableHTTPServerTransport }>();
+type Deps = { tools: any[]; RegisterTool: any; QuickbooksMCPServer: any };
+let depsPromise: Promise<Deps> | null = null;
 
-async function init(): Promise<McpServer> {
+async function loadDeps(): Promise<Deps> {
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseKey = process.env.SUPABASE_SERVICE_KEY;
   if (!supabaseUrl || !supabaseKey) {
@@ -219,24 +219,45 @@ async function init(): Promise<McpServer> {
     import('./tools/switch-client.tool.js'),
   ]);
 
-  const server = QuickbooksMCPServer.GetServer();
+  console.error(`[http] Loaded ${tools.length} tool modules`);
+  return { tools, RegisterTool, QuickbooksMCPServer };
+}
+
+function ensureDeps(): Promise<Deps> {
+  if (!depsPromise) depsPromise = loadDeps();
+  return depsPromise;
+}
+
+// Build a fresh MCP server (all tools registered) for a single request.
+// Stateless: nothing shared survives between requests, so a recycled
+// serverless instance can't orphan a session. Tool modules are import-cached,
+// so this is cheap after the first (cold-start) call.
+async function buildServer(): Promise<McpServer> {
+  const { tools, RegisterTool, QuickbooksMCPServer } = await ensureDeps();
+  const server = QuickbooksMCPServer.CreateServer();
   for (const toolModule of tools) {
     const toolDef = Object.values(toolModule).find(
       (v: any) => v && typeof v === 'object' && 'name' in v && 'handler' in v
     );
     if (toolDef) RegisterTool(server, toolDef as any);
   }
-
-  console.error(`[http] Registered ${tools.length} tools`);
   return server;
 }
 
-function ensureInit(): Promise<McpServer> {
-  if (!initPromise) initPromise = init();
-  return initPromise;
-}
-
 const app = express();
+
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, mcp-session-id');
+  res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
@@ -397,53 +418,46 @@ app.use('/mcp', (req, res, next) => {
   res.status(401).json({ error: 'Unauthorized' });
 });
 
+// Stateless Streamable HTTP: a fresh server + transport per request, with no
+// session id (sessionIdGenerator: undefined). Required on serverless (Vercel),
+// where instances recycle and an in-memory session map would be lost between
+// requests — the previous cause of "Server not initialized" / the connector's
+// "Invalid content from server" failures.
 app.post('/mcp', async (req, res) => {
-  const server = await ensureInit();
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-
-  if (sessionId && sessions.has(sessionId)) {
-    const session = sessions.get(sessionId)!;
-    await session.transport.handleRequest(req, res, req.body);
-    return;
+  try {
+    const server = await buildServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    res.on('close', () => {
+      transport.close();
+      server.close();
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err: any) {
+    console.error('[mcp] request failed:', err?.message || err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        error: { code: -32603, message: `Internal error: ${err?.message || err}` },
+        id: null,
+      });
+    }
   }
+});
 
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: () => randomUUID(),
+// Stateless mode has no long-lived sessions, so the SSE-stream (GET) and
+// session-teardown (DELETE) endpoints don't apply.
+const methodNotAllowed = (_req: express.Request, res: express.Response) => {
+  res.status(405).json({
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Method not allowed (stateless server)' },
+    id: null,
   });
-
-  transport.onclose = () => {
-    const sid = transport.sessionId;
-    if (sid) sessions.delete(sid);
-  };
-
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
-
-  if (transport.sessionId) {
-    sessions.set(transport.sessionId, { transport });
-  }
-});
-
-app.get('/mcp', async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (!sessionId || !sessions.has(sessionId)) {
-    res.status(400).json({ error: 'Invalid or missing session ID' });
-    return;
-  }
-  const session = sessions.get(sessionId)!;
-  await session.transport.handleRequest(req, res);
-});
-
-app.delete('/mcp', async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (sessionId && sessions.has(sessionId)) {
-    const session = sessions.get(sessionId)!;
-    await session.transport.handleRequest(req, res);
-    sessions.delete(sessionId);
-  } else {
-    res.status(200).end();
-  }
-});
+};
+app.get('/mcp', methodNotAllowed);
+app.delete('/mcp', methodNotAllowed);
 
 app.get('/cron/keep-alive', async (req, res) => {
   const authHeader = req.headers.authorization;
@@ -523,8 +537,8 @@ app.get('/cron/keep-alive', async (req, res) => {
 
 app.get('/health', async (_req, res) => {
   try {
-    await ensureInit();
-    res.json({ status: 'ok', client: QBO_CLIENT_NAME, sessions: sessions.size });
+    await ensureDeps();
+    res.json({ status: 'ok', client: QBO_CLIENT_NAME, mode: 'stateless' });
   } catch (err: any) {
     res.status(500).json({ status: 'error', message: err.message });
   }
@@ -532,7 +546,7 @@ app.get('/health', async (_req, res) => {
 
 // Local dev: listen on PORT. On Vercel: export the app.
 if (!process.env.VERCEL) {
-  ensureInit().then(() => {
+  ensureDeps().then(() => {
     app.listen(PORT, () => {
       console.error(`[http] QBO MCP server listening on port ${PORT}`);
       console.error(`[http] Client: ${QBO_CLIENT_NAME}`);
