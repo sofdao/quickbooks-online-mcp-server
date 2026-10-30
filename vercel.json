@@ -3,7 +3,8 @@
   "builds": [
     {
       "src": "dist/http-server.js",
-      "use": "@vercel/node"
+      "use": "@vercel/node",
+      "config": { "maxDuration": 120 }
     }
   ],
   "routes": [
@@ -12,7 +13,7 @@
   "crons": [
     {
       "path": "/cron/keep-alive",
-      "schedule": "0 6 * * 1"
+      "schedule": "0 7 * * 1"
     }
   ]
 }

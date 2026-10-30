@@ -6,6 +6,8 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import open from 'open';
+import { getRequestContext, type QboRequestContext } from './request-context.js';
+import { isIntuitAuthFailure, describeIntuitError } from '../connect/intuit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -13,7 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // This matters when the MCP server is spawned by a host (e.g. Claude Code,
 // Cursor) whose working directory is not the project root — without this,
 // dotenv silently finds nothing and startup fails.
-dotenv.config({ path: path.join(__dirname, '..', '..', '.env') });
+dotenv.config({ path: process.env.QBO_ENV_FILE || path.join(__dirname, '..', '..', '.env') });
 
 // Register once at module level — registering inside startOAuthFlow() would
 // accumulate duplicate handlers on every OAuth call.
@@ -37,7 +39,10 @@ if (!client_id || !client_secret || !redirect_uri) {
   throw Error("Client ID, Client Secret and Redirect URI must be set in environment variables");
 }
 
-class QuickbooksClient {
+/** Re-reads a company's credentials from the durable store (hosted mode). */
+export type TokenReloader = () => Promise<{ refreshToken: string; realmId: string } | undefined>;
+
+export class QuickbooksClient {
   private readonly clientId: string;
   private readonly clientSecret: string;
   private refreshToken?: string;
@@ -49,6 +54,10 @@ class QuickbooksClient {
   private oauthClient: OAuthClient;
   private isAuthenticating: boolean = false;
   private redirectUri: string;
+  // Slug this client persists rotated tokens under. Falls back to
+  // QBO_CLIENT_NAME for the single-company stdio server.
+  private clientName?: string;
+  private tokenReloader?: TokenReloader;
 
   constructor(config: {
     clientId: string;
@@ -57,7 +66,11 @@ class QuickbooksClient {
     realmId?: string;
     environment: string;
     redirectUri: string;
+    clientName?: string;
+    tokenReloader?: TokenReloader;
   }) {
+    this.clientName = config.clientName;
+    this.tokenReloader = config.tokenReloader;
     this.clientId = config.clientId;
     this.clientSecret = config.clientSecret;
     this.refreshToken = config.refreshToken;
@@ -72,16 +85,46 @@ class QuickbooksClient {
     });
   }
 
-  reconfigure(refreshToken: string, realmId: string): void {
+  reconfigure(refreshToken: string, realmId: string, clientName?: string): void {
     this.refreshToken = refreshToken;
     this.realmId = realmId;
+    if (clientName) this.clientName = clientName;
     this.accessToken = undefined;
     this.accessTokenExpiry = undefined;
     this.quickbooksInstance = undefined;
     this.refreshInFlight = undefined;
   }
 
+  /**
+   * Adopt credentials from the durable store when they differ from the ones in
+   * memory. A still-valid access token is kept (the store is reconciled at the
+   * next refresh, see refreshAccessToken), so a request never pays for a
+   * refresh it does not need.
+   */
+  syncCredentials(refreshToken: string, realmId: string): void {
+    if (this.refreshToken === refreshToken && this.realmId === realmId) return;
+    const accessValid = !!this.accessToken && !!this.accessTokenExpiry && this.accessTokenExpiry > new Date();
+    if (accessValid && this.realmId === realmId) return;
+    this.reconfigure(refreshToken, realmId);
+  }
+
+  /**
+   * The interactive flow below binds a local port and opens a browser; that is
+   * only meaningful for the stdio server on a workstation. Hosted requests get
+   * an error that points the user at the connect page instead.
+   */
+  private assertInteractiveAuthAllowed(): void {
+    const ctx = getRequestContext();
+    if (!ctx && !process.env.VERCEL) return;
+    const slug = this.clientName ?? ctx?.slug ?? 'this company';
+    const url = ctx?.connectUrl?.();
+    throw new Error(url
+      ? `QuickBooks company "${slug}" is not connected. Ask the user to connect it here, then retry: ${url}`
+      : `QuickBooks company "${slug}" has no stored authorization.`);
+  }
+
   private async startOAuthFlow(): Promise<void> {
+    this.assertInteractiveAuthAllowed();
     if (this.isAuthenticating) {
       return;
     }
@@ -110,7 +153,7 @@ class QuickbooksClient {
             // Save tokens
             this.refreshToken = tokens.refresh_token;
             this.realmId = tokens.realmId;
-            this.saveTokensToEnv();
+            await this.persistTokens();
             
             // Send success response
             res.writeHead(200, { 'Content-Type': 'text/html' });
@@ -198,6 +241,27 @@ class QuickbooksClient {
     });
   }
 
+  /**
+   * Persist the current refresh token / realm id.
+   *
+   * The durable stores (clients.json in launcher mode, Supabase in hosted mode)
+   * are written first and awaited, so a serverless instance cannot be frozen
+   * before a rotated token is saved. The .env copy is best effort: on read-only
+   * filesystems (Vercel) it fails, and that must not hide the durable write.
+   */
+  private async persistTokens(): Promise<void> {
+    await this.saveTokensToClientStore();
+    try {
+      this.saveTokensToEnv();
+    } catch (err) {
+      if (process.env.SUPABASE_URL || process.env.QBO_CLIENTS_PATH) {
+        console.error('[qbo-client] .env not writable; tokens were persisted to the client store instead');
+      } else {
+        throw err;
+      }
+    }
+  }
+
   private saveTokensToEnv(): void {
     const tokenPath = path.join(__dirname, '..', '..', '.env');
     const envContent = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf-8') : '';
@@ -226,12 +290,10 @@ class QuickbooksClient {
       try { fs.unlinkSync(tmpPath); } catch { /* best effort */ }
       throw err;
     }
-
-    this.saveTokensToClientsJson();
   }
 
-  private saveTokensToClientsJson(): void {
-    const clientName = process.env.QBO_CLIENT_NAME;
+  private async saveTokensToClientStore(): Promise<void> {
+    const clientName = this.clientName ?? process.env.QBO_CLIENT_NAME;
     if (!clientName) return;
 
     // Local file persistence (launcher mode)
@@ -251,26 +313,35 @@ class QuickbooksClient {
       }
     }
 
-    // Supabase persistence (hosted mode)
+    // Supabase persistence (hosted mode) — awaited, see persistTokens()
     const supabaseUrl = process.env.SUPABASE_URL;
     const supabaseKey = process.env.SUPABASE_SERVICE_KEY;
     if (supabaseUrl && supabaseKey) {
-      const update: Record<string, string> = { updated_at: new Date().toISOString() };
+      const now = new Date().toISOString();
+      const update: Record<string, string | null> = {
+        updated_at: now,
+        last_refreshed_at: now,
+        status: 'connected',
+        last_error: null,
+      };
       if (this.refreshToken) update.refresh_token = this.refreshToken;
       if (this.realmId) update.realm_id = this.realmId;
 
-      fetch(`${supabaseUrl}/rest/v1/qbo_clients?slug=eq.${clientName}`, {
-        method: 'PATCH',
-        headers: {
-          'apikey': supabaseKey,
-          'Authorization': `Bearer ${supabaseKey}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=minimal',
-        },
-        body: JSON.stringify(update),
-      }).catch(() => {
-        // best effort
-      });
+      try {
+        const resp = await fetch(`${supabaseUrl}/rest/v1/qbo_clients?slug=eq.${encodeURIComponent(clientName)}`, {
+          method: 'PATCH',
+          headers: {
+            'apikey': supabaseKey,
+            'Authorization': `Bearer ${supabaseKey}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal',
+          },
+          body: JSON.stringify(update),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      } catch (err) {
+        console.error(`[qbo-client] Failed to persist rotated refresh token for "${clientName}" to Supabase:`, err instanceof Error ? err.message : err);
+      }
     }
   }
 
@@ -296,7 +367,19 @@ class QuickbooksClient {
     this.refreshInFlight = (async () => {
       try {
         // At this point we know refreshToken is not undefined
-        const authResponse = await this.oauthClient.refreshUsingToken(this.refreshToken!);
+        let authResponse: Awaited<ReturnType<OAuthClient['refreshUsingToken']>>;
+        try {
+          authResponse = await this.oauthClient.refreshUsingToken(this.refreshToken!);
+        } catch (firstErr) {
+          // Another instance (or the keep-alive cron) may have rotated the token
+          // after this process loaded it. Re-read the durable store and retry once.
+          const latest = this.tokenReloader ? await this.tokenReloader().catch(() => undefined) : undefined;
+          if (!latest || latest.refreshToken === this.refreshToken) throw firstErr;
+          console.error('[qbo-client] Refresh failed with the in-memory token; retrying with the latest stored token');
+          this.refreshToken = latest.refreshToken;
+          if (latest.realmId) this.realmId = latest.realmId;
+          authResponse = await this.oauthClient.refreshUsingToken(this.refreshToken);
+        }
 
         // The intuit-oauth type declarations are incomplete — the runtime
         // token object also contains refresh_token, x_refresh_token_expires_in,
@@ -320,8 +403,8 @@ class QuickbooksClient {
         if (newRefreshToken && newRefreshToken !== this.refreshToken) {
           this.refreshToken = newRefreshToken;
           try {
-            this.saveTokensToEnv();
-            console.error('[qbo-client] Refresh token rotated and persisted to .env');
+            await this.persistTokens();
+            console.error('[qbo-client] Refresh token rotated and persisted');
           } catch (persistErr) {
             // Don't fail the whole refresh just because we couldn't write to
             // disk; the in-memory token is still valid for this process.
@@ -342,14 +425,35 @@ class QuickbooksClient {
           expires_in: expiresIn,
         };
       } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`Failed to refresh Quickbooks token: ${message}`);
+        throw await this.describeRefreshFailure(error);
       } finally {
         this.refreshInFlight = undefined;
       }
     })();
 
     return this.refreshInFlight;
+  }
+
+  /**
+   * Turn a failed refresh into an actionable error. When Intuit rejected the
+   * stored authorization itself, the company is flagged in the store and, in
+   * self-serve mode, the message carries the link where the user reconnects it.
+   */
+  private async describeRefreshFailure(error: unknown): Promise<Error> {
+    const detail = describeIntuitError(error);
+    if (!isIntuitAuthFailure(error)) {
+      return new Error(`Failed to refresh Quickbooks token: ${detail}`);
+    }
+    const ctx: QboRequestContext | undefined = getRequestContext();
+    const slug = this.clientName ?? process.env.QBO_CLIENT_NAME ?? 'this company';
+    if (ctx?.markNeedsReconnect && this.clientName) {
+      await ctx.markNeedsReconnect(this.clientName, detail).catch((err) =>
+        console.error('[qbo-client] could not record the authorization failure:', err instanceof Error ? err.message : err));
+    }
+    const url = ctx?.connectUrl?.();
+    return new Error(url
+      ? `The QuickBooks authorization for "${slug}" has expired or was revoked (${detail}). Ask the user to reconnect it here, then retry: ${url}`
+      : `The QuickBooks authorization for "${slug}" has expired or was revoked (${detail}). Re-authorize it and try again.`);
   }
 
   async authenticate() {
@@ -394,11 +498,73 @@ class QuickbooksClient {
   }
 }
 
-export const quickbooksClient = new QuickbooksClient({
+const baseConfig = {
   clientId: client_id,
   clientSecret: client_secret,
-  refreshToken: refresh_token,
-  realmId: realm_id,
   environment: environment,
   redirectUri: redirect_uri,
+};
+
+// The process-wide client used by the stdio server (and by any code that runs
+// outside a request context).
+const defaultClient = new QuickbooksClient({
+  ...baseConfig,
+  refreshToken: refresh_token,
+  realmId: realm_id,
+});
+
+// Hosted mode: one client per company slug, shared by every request on this
+// instance so access tokens are reused instead of refreshed on every call.
+const clientsBySlug = new Map<string, QuickbooksClient>();
+
+/**
+ * Return the client bound to a company slug, creating it on first use and
+ * syncing its credentials with the durable store on later uses.
+ */
+export function getClientForSlug(
+  slug: string,
+  realmId: string,
+  refreshToken: string,
+  tokenReloader?: TokenReloader,
+): QuickbooksClient {
+  let client = clientsBySlug.get(slug);
+  if (!client) {
+    client = new QuickbooksClient({ ...baseConfig, refreshToken, realmId, clientName: slug, tokenReloader });
+    clientsBySlug.set(slug, client);
+  } else {
+    client.syncCredentials(refreshToken, realmId);
+  }
+  return client;
+}
+
+function activeClient(): QuickbooksClient {
+  const ctx = getRequestContext();
+  if (!ctx) return defaultClient;
+  if (!ctx.slug) {
+    const url = ctx.connectUrl?.();
+    throw new Error(
+      'No QuickBooks company is selected for this session. Call list_clients, then switch_client with the company slug.'
+      + (url ? ` To connect a company, the user must open: ${url}` : ''),
+    );
+  }
+  const client = clientsBySlug.get(ctx.slug);
+  if (!client) throw new Error(`No QuickBooks client registered for "${ctx.slug}"`);
+  return client;
+}
+
+/**
+ * The client every handler uses. Outside a request context (stdio server) it
+ * is the default client; inside one it is the client for the session's
+ * company, so one shared process can serve several companies safely.
+ */
+export const quickbooksClient: QuickbooksClient = new Proxy(defaultClient, {
+  get(_target, prop) {
+    const client = activeClient();
+    const value = Reflect.get(client, prop, client);
+    return typeof value === 'function' ? value.bind(client) : value;
+  },
+  set(_target, prop, value) {
+    const client = activeClient();
+    return Reflect.set(client, prop, value, client);
+  },
 });

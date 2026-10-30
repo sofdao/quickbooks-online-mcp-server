@@ -9,3 +9,4 @@ coverage
 .env.*.local
 clients.json
 .vercel
+.env.bak*

@@ -1,0 +1,12 @@
+# dist/ must be uploaded: the legacy `builds` entry points at dist/http-server.js
+# (it is still rebuilt on Vercel by `prepare`). Secrets and local-only files stay home.
+.git
+node_modules
+coverage
+tests
+docs
+.env
+.env.*
+clients.json
+*.log
+.qodo

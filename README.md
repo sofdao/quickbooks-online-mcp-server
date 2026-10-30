@@ -454,3 +454,11 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 - Based on [Intuit's QuickBooks Online MCP Server](https://github.com/intuit/quickbooks-online-mcp-server)
 - Built with the [Model Context Protocol](https://modelcontextprotocol.io/)
+
+## Hosted server and self-serve partner deployments
+
+`npm run serve` (or the Vercel build of `dist/http-server.js`) exposes the same
+tools over Streamable HTTP with OAuth, a Supabase-backed client store and a weekly
+token keep-alive. Partners can be given their own deployment where their users
+connect their QuickBooks companies themselves; see
+[docs/self-serve-mode.md](docs/self-serve-mode.md).

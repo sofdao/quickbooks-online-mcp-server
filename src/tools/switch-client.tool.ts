@@ -2,6 +2,7 @@ import { ToolDefinition } from "../types/tool-definition.js";
 import { z } from "zod";
 import { createClient } from "@supabase/supabase-js";
 import { quickbooksClient } from "../clients/quickbooks-client.js";
+import { getRequestContext } from "../clients/request-context.js";
 
 const toolName = "switch_client";
 const toolDescription =
@@ -25,7 +26,7 @@ const toolHandler = async (args: any) => {
   const supabase = createClient(supabaseUrl, supabaseKey);
   const { data, error } = await supabase
     .from("qbo_clients")
-    .select("slug, name, realm_id, refresh_token")
+    .select("slug, name, realm_id, refresh_token, status, last_error")
     .eq("slug", slug)
     .single();
 
@@ -40,10 +41,39 @@ const toolHandler = async (args: any) => {
     };
   }
 
-  quickbooksClient.reconfigure(data.refresh_token, data.realm_id);
-  process.env.QUICKBOOKS_REFRESH_TOKEN = data.refresh_token;
-  process.env.QUICKBOOKS_REALM_ID = data.realm_id;
-  process.env.QBO_CLIENT_NAME = data.slug;
+  const ctx = getRequestContext();
+  if (ctx) {
+    // Hosted server: the choice belongs to this MCP session only, and is
+    // persisted so any instance serving the session sees it.
+    try {
+      await ctx.switchClient(data.slug, data.realm_id, data.refresh_token);
+    } catch (switchErr: any) {
+      return {
+        content: [{ type: "text" as const, text: `Could not switch to "${data.name}": ${switchErr.message}` }],
+      };
+    }
+
+    if (data.status === "needs_reconnect") {
+      const url = ctx.connectUrl?.();
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Switched to "${data.name}" (realm: ${data.realm_id}), but its QuickBooks authorization no longer works`
+              + (data.last_error ? ` (${data.last_error})` : "")
+              + `. QuickBooks calls will fail until the user reconnects it`
+              + (url ? ` here: ${url}` : ".")
+          },
+        ],
+      };
+    }
+  } else {
+    // Single-company stdio server: reconfigure the process-wide client.
+    quickbooksClient.reconfigure(data.refresh_token, data.realm_id, data.slug);
+    process.env.QUICKBOOKS_REFRESH_TOKEN = data.refresh_token;
+    process.env.QUICKBOOKS_REALM_ID = data.realm_id;
+    process.env.QBO_CLIENT_NAME = data.slug;
+  }
 
   try {
     await quickbooksClient.authenticate();
@@ -52,7 +82,7 @@ const toolHandler = async (args: any) => {
       content: [
         {
           type: "text" as const,
-          text: `Switched to "${data.name}" but authentication failed: ${authErr.message}. The refresh token may need to be renewed.`,
+          text: `Switched to "${data.name}" but authentication failed: ${authErr.message}`,
         },
       ],
     };
